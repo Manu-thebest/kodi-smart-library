@@ -1047,69 +1047,12 @@ def check_and_update():
                 total_changed += write_episodes(show_dir, show, s_num, eps)
 
     # ── Peliculas ──
-    # v6.13.7: el .nfo se escribe para TODAS las peliculas, sean de Amazon o de
-    # cualquier otra fuente. Sin el, si el buscador de internet no reconoce el
-    # titulo, Kodi descarta el .strm ("No information found for item X") y la
-    # pelicula no entra en la biblioteca aunque el fichero este en disco.
-    # Se comprueba con os.path (no con xbmcvfs): es el mismo sistema de ficheros
-    # que ya usa save_metadata y no depende de como resuelva Kodi la ruta.
-    movies = meta.get("movies", {}) or {}
-    pelis_strm = pelis_nfo = 0
-    for title, path in movies.items():
-        movie_dir = os.path.join(MOVIES_DIR, title)
-        strm_path = os.path.join(movie_dir, "%s.strm" % title)
-        if os.path.isfile(strm_path):
-            pelis_strm += 1
-            if write_movie_nfo(movie_dir, title):
-                pelis_nfo += 1
-                total_changed += 1
-                _touch(strm_path)
-        if not is_amazon(path):
-            continue
-        # OJO (v6.13.4): NO listar `path`. La URL de una pelicula es de
-        # REPRODUCCION (`?asin=...&mode=PlayVideo`): un Files.GetDirectory
-        # sobre ella hace que el add-on de Amazon RESUELVA el video
-        # (GetPlaybackResources) y saque el DIALOGO DE "continuar viendo"
-        # el solo, sin que nadie lo haya pedido. Se re-resuelve por titulo
-        # (barato, 1-3s) y solo se reescribe si la URL cambio o falta el .strm.
-        new_url = find_movie_by_title(title)
-        if not new_url:
-            continue
-        if new_url == path and xbmcvfs.exists(strm_path):
-            continue
-        movies[title] = new_url
-        if new_url != path:
-            meta_dirty = True
-        try:
-            if not xbmcvfs.exists(movie_dir):
-                xbmcvfs.mkdirs(movie_dir)
-            with xbmcvfs.File(strm_path, 'w') as f:
-                f.write(new_url)
-            total_changed += 1
-            log("  ~ pelicula actualizada: %s" % title)
-        except Exception as exc:                # noqa: BLE001
-            log("  error escribiendo peli %s: %s" % (title, exc))
-
-    # Carpetas de pelicula con .strm que NO estan en el registro (restos de
-    # versiones anteriores): sin .nfo tambien se descartan, asi que se cubren.
-    pelis_extra = 0
-    try:
-        for name in sorted(os.listdir(MOVIES_DIR)):
-            d = os.path.join(MOVIES_DIR, name)
-            if name in movies or not os.path.isdir(d):
-                continue
-            strm = os.path.join(d, "%s.strm" % name)
-            if os.path.isfile(strm):
-                if write_movie_nfo(d, name):
-                    pelis_extra += 1
-                    total_changed += 1
-                    _touch(strm)
-    except Exception as exc:                    # noqa: BLE001
-        log("  error recorriendo peliculas en disco: %s" % exc)
-    if movies or pelis_extra:
-        log("Películas: %d en el registro, %d con .strm, %d .nfo escritos, "
-            "%d carpetas fuera del registro" %
-            (len(movies), pelis_strm, pelis_nfo + pelis_extra, pelis_extra))
+    # Las peliculas NO se siguen (esto antes reescribia el .nfo de todas,
+    # tocaba su mtime y re-resolvia la URL de las de Amazon en cada pasada:
+    # un seguimiento perpetuo igual que el de las series). Ahora al añadir
+    # una pelicula se deja su .strm y su .nfo una sola vez -- en el menu
+    # contextual -- y aqui no se vuelve a mirar nunca.
+    pelis_strm = pelis_nfo = pelis_extra = 0
 
     if meta_dirty:
         save_metadata(meta)

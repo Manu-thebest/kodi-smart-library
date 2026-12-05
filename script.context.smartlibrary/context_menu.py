@@ -471,6 +471,32 @@ def ask(prompt, default, numeric=False):
 
 # ── Modo película ─────────────────────────────────────────────────────────────
 
+def write_movie_nfo(movie_dir, title):
+    """Deja el .nfo de la película UNA sola vez, al añadirla.
+
+    Sin .nfo, si el buscador de internet no reconoce el título, Kodi descarta
+    el .strm y la película no entra en la biblioteca. Se escribe aquí y no en
+    el servicio: una película no se "sigue", se añade y a correr.
+    """
+    m = re.search(r'\((\d{4})\)', title or '')
+    year = m.group(1) if m else ''
+    name = re.sub(r'\s*\(\d{4}\)\s*$', '', title or '').strip() or title
+    lines = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+             '<movie>',
+             '  <title>%s</title>' % _xml_escape(name)]
+    if year:
+        lines.append('  <year>%s</year>' % year)
+    lines.append('</movie>')
+    nfo = os.path.join(movie_dir, "%s.nfo" % title)
+    try:
+        with xbmcvfs.File(nfo, 'w') as f:
+            f.write("\n".join(lines) + "\n")
+        return True
+    except Exception as exc:                    # noqa: BLE001
+        log("  error escribiendo nfo de pelicula %s: %s" % (nfo, exc))
+        return False
+
+
 def handle_movie(label, path):
     clean     = strip_tags(label)
     year_m    = re.search(r'\((\d{4})\)', clean)
@@ -499,6 +525,8 @@ def handle_movie(label, path):
 
     with xbmcvfs.File(strm_path, 'w') as f:
         f.write(path)
+
+    write_movie_nfo(movie_dir, movie_name)
 
     register_movie(movie_name, path)
     log(f"Película añadida: {movie_name}")
