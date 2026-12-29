@@ -162,7 +162,7 @@ def list_dir(path):
             result = _rpc_once({
                 "jsonrpc": "2.0", "method": "Files.GetDirectory",
                 "params": {"directory": path, "media": media,
-                           "properties": ["season", "episode", "title", "file"]},
+                           "properties": ["season", "episode", "title", "showtitle", "file"]},
                 "id": 1,
             })
             files = (result or {}).get('files') or []
@@ -192,6 +192,109 @@ def strip_guids(path):
     if fixed != path and not fixed.endswith('/'):
         fixed += '/'
     return fixed
+
+
+# ── Enlace DURADERO para Amazon (rama Watchlist a partir del GTI) ─────────────
+# Los enlaces que salen del BUSCADOR del add-on de Amazon son del tipo
+#   .../pv/browse/search/<estanteria>/<serie>/<temporada>
+# y la rama "search" solo existe mientras dura la cache del catalogo del plugin:
+# al caducar, la ruta desaparece y la serie deja de actualizarse (por eso habia
+# que "re-apuntar" series a mano).
+# Lo unico estable es el GTI, asi que se reescribe a la rama Watchlist, que el
+# plugin reconstruye siempre a partir del GTI:
+#   plugin://plugin.video.amazon-test/pv/browse/root/Watchlist/watchlist/tv/<serie>/<temporada>
+# El mediatype/parent de cada GTI se lee de la cache del propio plugin
+# (videoCache.db, tabla videodata; si no esta, los antiguos PVVideoData*.pvdp).
+_AMAZON_VD_DIR = xbmcvfs.translatePath(
+    "special://profile/addon_data/plugin.video.amazon-test/")
+_pv_videodata = None          # gti -> info, cacheada por ejecucion
+
+
+def _amazon_videodata():
+    global _pv_videodata
+    if _pv_videodata is not None:
+        return _pv_videodata
+    _pv_videodata = {}
+    try:
+        import glob as _glob
+        for db in sorted(_glob.glob(os.path.join(_AMAZON_VD_DIR, 'videoCache.db')),
+                         key=os.path.getmtime, reverse=True):
+            try:
+                import sqlite3
+                con = sqlite3.connect('file:%s?mode=ro' % db, uri=True)
+                for gti, js in con.execute("select gti, data_json from videodata"):
+                    try:
+                        _pv_videodata[gti] = json.loads(js)
+                    except ValueError:
+                        pass
+                con.close()
+                log("videoCache.db: %d GTIs en cache" % len(_pv_videodata))
+                break
+            except Exception as e:                          # noqa: BLE001
+                log("videoCache.db ilegible (%s): %s"
+                    % (os.path.basename(db), e))
+    except Exception as e:                                  # noqa: BLE001
+        log("No se pudo leer videoCache.db: %s" % e)
+    if not _pv_videodata:
+        try:
+            import glob as _glob
+            for path in sorted(_glob.glob(os.path.join(_AMAZON_VD_DIR, 'PVVideoData*')),
+                               key=os.path.getmtime, reverse=True):
+                try:
+                    with open(path, 'r', encoding='utf-8') as f:
+                        _pv_videodata = json.load(f)
+                    break
+                except Exception:                           # noqa: BLE001
+                    pass
+        except Exception:                                   # noqa: BLE001
+            pass
+    return _pv_videodata
+
+
+def amazon_watchlist_url(series_gti, season_gti):
+    return (AMZ_PLUGIN + "pv/browse/root/Watchlist/watchlist/tv/"
+            "%s/%s" % (series_gti, season_gti))
+
+
+def normalize_amazon_url(url):
+    """Enlace duradero de Amazon a partir de uno que caduca (buscador o detail).
+
+    Temporada -> rama Watchlist (serie/temporada por GTI).
+    Pelicula  -> enlace directo de reproduccion (no depende del catalogo).
+    Si no hay nada que arreglar, o no se puede resolver, devuelve la url igual.
+    """
+    if not url or 'plugin.video.amazon-test' not in url:
+        return url
+    if '/pv/browse/root/Watchlist/' in url:
+        return url
+    if 'mode=PlayVideo' in url:
+        return url          # enlace de reproduccion: no depende del catalogo
+    gtis = re.findall(r'amzn1\.dv\.gti\.[0-9a-fA-F-]+', url)
+    if not gtis:
+        return url
+    vd = _amazon_videodata()
+    series = season = movie = None
+    for gti in reversed(gtis):
+        info = vd.get(gti)
+        if not info:
+            continue
+        mt = ((info.get('metadata') or {}).get('videometa') or {}).get('mediatype')
+        if mt == 'season' and not season:
+            season = gti
+            series = info.get('parent') or series
+        elif mt == 'tvshow' and not series:
+            series = gti
+        elif mt == 'movie' and not movie:
+            movie = (gti, info.get('title') or '')
+    if series and season:
+        return amazon_watchlist_url(series, season)
+    if movie:
+        from urllib.parse import quote_plus
+        return (AMZ_PLUGIN + "?asin=%s&mode=PlayVideo&name=%s"
+                "&adult=0&trailer=0&selbitrate=0"
+                % (movie[0], quote_plus(movie[1])))
+    log("  no se pudo normalizar el enlace de Amazon: %s" % url[:70])
+    return url
 
 
 def series_node(season_path):
@@ -229,6 +332,54 @@ def find_series_by_title(title):
         if hit:
             return hit
     return None
+
+
+def amazon_seasons_by_title(title):
+    """Devuelve {temporada: ruta} buscando la serie en Amazon por titulo.
+
+    v6.13.8 — la busqueda de Amazon ya NO devuelve un nodo de serie con el
+    titulo: devuelve las temporadas directamente ("Temporada 1", "Temporada 2",
+    ...) y el nombre de la serie viene en el campo `showtitle` de cada entrada.
+    Comparar solo la etiqueta (lo que hacia find_series_by_title) no encajaba
+    nunca y se acababa llamando a rutas de resultados caducadas: el add-on
+    respondia con el aviso "Catalog error" y la llamada se quedaba colgada.
+    """
+    want = norm_title(title)
+    if not want:
+        return {}
+    query = title.strip().replace(' ', '+')
+    log("  buscando en Amazon por titulo: %r" % title)
+    items = list_dir(AMZ_SEARCH + query)
+    if not items:
+        return {}
+
+    seasons = {}
+
+    def _recoger(pool):
+        for it in (pool or []):
+            if it.get('filetype') != 'directory':
+                continue
+            if norm_title(it.get('showtitle')) != want:
+                continue
+            n = it.get('season')
+            if not isinstance(n, int) or n < 1:
+                n = season_number(it.get('label')) or season_number(it.get('file'))
+            if n is None or n < 1 or n > 99:
+                continue
+            if n not in seasons:
+                # enlace durable (Watchlist) en vez del de la busqueda
+                seasons[n] = normalize_amazon_url(it.get('file'))
+
+    _recoger(items)                       # si la busqueda ya trae las temporadas
+    for it in items:                      # si no, entrar en las secciones
+        if it.get('filetype') != 'directory':
+            continue
+        _recoger(list_dir(it.get('file')))
+        if seasons:
+            break
+    if seasons:
+        log("  %s: %d temporada(s) via busqueda" % (title, len(seasons)))
+    return seasons
 
 
 def _match_title(items, title):
@@ -623,16 +774,10 @@ def resolve_amazon_seasons(show, stored):
     """
     seasons = {}
 
-    series_path = find_series_by_title(show)
-    if series_path:
-        for it in list_dir(series_path):
-            if it.get('filetype') != 'directory':
-                continue
-            n = season_number(it.get('label')) or season_number(it.get('file'))
-            if n is None or n < 1 or n > 99:
-                continue
-            if n not in seasons:
-                seasons[n] = it.get('file')
+    # v6.13.8 — antes: series_path = find_series_by_title(show) + list_dir.
+    # Amazon ya devuelve temporadas sueltas con showtitle; se resuelven en una
+    # sola funcion (y si no hay suerte se cae a las rutas guardadas).
+    seasons.update(amazon_seasons_by_title(show))
 
     if not seasons:
         for s_str, path in (stored or {}).items():
@@ -645,7 +790,7 @@ def resolve_amazon_seasons(show, stored):
             if n in seasons or n < 1 or n > 99:
                 continue
             if list_dir(path):
-                seasons[n] = path
+                seasons[n] = normalize_amazon_url(path)
 
     if not seasons:
         log("  %s: no se pudo localizar en Amazon" % show)

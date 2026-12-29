@@ -231,7 +231,110 @@ def save_metadata(meta):
         if lock:
             lock.close()
 
+# ── Enlace DURADERO para Amazon (rama Watchlist a partir del GTI) ─────────────
+# Al anadir una serie desde el BUSCADOR del add-on de Amazon, el enlace del
+# resultado es .../pv/browse/search/<estanteria>/<serie>/<temporada>, y la rama
+# "search" solo existe mientras dura la cache del catalogo del plugin: al
+# caducar, el enlace guardado deja de valer y la serie se queda muerta.
+# Lo unico estable es el GTI, asi que se guarda la rama Watchlist, que el plugin
+# reconstruye siempre desde el GTI:
+#   plugin://plugin.video.amazon-test/pv/browse/root/Watchlist/watchlist/tv/<serie>/<temporada>
+# El mediatype/parent de cada GTI sale de la cache del plugin (videoCache.db,
+# tabla videodata; si no esta, los antiguos PVVideoData*.pvdp).
+_AMAZON_VD_DIR = xbmcvfs.translatePath(
+    "special://profile/addon_data/plugin.video.amazon-test/")
+_pv_videodata = None
+
+
+def _amazon_videodata():
+    global _pv_videodata
+    if _pv_videodata is not None:
+        return _pv_videodata
+    _pv_videodata = {}
+    try:
+        import glob as _glob
+        for db in sorted(_glob.glob(os.path.join(_AMAZON_VD_DIR, 'videoCache.db')),
+                         key=os.path.getmtime, reverse=True):
+            try:
+                import sqlite3
+                con = sqlite3.connect('file:%s?mode=ro' % db, uri=True)
+                for gti, js in con.execute("select gti, data_json from videodata"):
+                    try:
+                        _pv_videodata[gti] = json.loads(js)
+                    except ValueError:
+                        pass
+                con.close()
+                log("videoCache.db: %d GTIs en cache" % len(_pv_videodata))
+                break
+            except Exception as e:                          # noqa: BLE001
+                log("videoCache.db ilegible (%s): %s"
+                    % (os.path.basename(db), e))
+    except Exception as e:                                  # noqa: BLE001
+        log("No se pudo leer videoCache.db: %s" % e)
+    if not _pv_videodata:
+        try:
+            import glob as _glob
+            for path in sorted(_glob.glob(os.path.join(_AMAZON_VD_DIR, 'PVVideoData*')),
+                               key=os.path.getmtime, reverse=True):
+                try:
+                    with open(path, 'r', encoding='utf-8') as f:
+                        _pv_videodata = json.load(f)
+                    break
+                except Exception:                           # noqa: BLE001
+                    pass
+        except Exception:                                   # noqa: BLE001
+            pass
+    return _pv_videodata
+
+
+def amazon_watchlist_url(series_gti, season_gti):
+    return ("plugin://plugin.video.amazon-test/pv/browse/root/Watchlist/watchlist/tv/"
+            "%s/%s" % (series_gti, season_gti))
+
+
+def normalize_amazon_url(url):
+    """Enlace duradero de Amazon a partir de uno que caduca (buscador o detail).
+
+    Temporada -> rama Watchlist (serie/temporada por GTI).
+    Pelicula  -> enlace directo de reproduccion (no depende del catalogo).
+    Si no hay nada que arreglar, o no se puede resolver, devuelve la url igual.
+    """
+    if not url or 'plugin.video.amazon-test' not in url:
+        return url
+    if '/pv/browse/root/Watchlist/' in url:
+        return url
+    if 'mode=PlayVideo' in url:
+        return url          # enlace de reproduccion: no depende del catalogo
+    gtis = re.findall(r'amzn1\.dv\.gti\.[0-9a-fA-F-]+', url)
+    if not gtis:
+        return url
+    vd = _amazon_videodata()
+    series = season = movie = None
+    for gti in reversed(gtis):
+        info = vd.get(gti)
+        if not info:
+            continue
+        mt = ((info.get('metadata') or {}).get('videometa') or {}).get('mediatype')
+        if mt == 'season' and not season:
+            season = gti
+            series = info.get('parent') or series
+        elif mt == 'tvshow' and not series:
+            series = gti
+        elif mt == 'movie' and not movie:
+            movie = (gti, info.get('title') or '')
+    if series and season:
+        return amazon_watchlist_url(series, season)
+    if movie:
+        from urllib.parse import quote_plus
+        return ("plugin://plugin.video.amazon-test/?asin=%s&mode=PlayVideo&name=%s"
+                "&adult=0&trailer=0&selbitrate=0"
+                % (movie[0], quote_plus(movie[1])))
+    log("No se pudo normalizar el enlace de Amazon: %s" % url[:70])
+    return url
+
+
 def register_tvshow(show, s_num, path):
+    path = normalize_amazon_url(path)
     log(f"Registrando serie: {show} T{s_num} → {path}")
     meta = load_metadata()
     meta.setdefault("tvshows", {}).setdefault(show, {})[str(s_num)] = path
@@ -522,6 +625,8 @@ def handle_movie(label, path):
             f"'{movie_name}' ya estaba en la librería",
             xbmcgui.NOTIFICATION_INFO, 3000)
         return
+
+    path = normalize_amazon_url(path)
 
     with xbmcvfs.File(strm_path, 'w') as f:
         f.write(path)
@@ -910,12 +1015,13 @@ def main():
         dp.create("Smart Library", f"{show} — Serie completa")
         season_data = []
         for s in seasons:
-            eps   = [e for e in get_items(s.get('file', '')) if not is_promo(e)]
+            spath = normalize_amazon_url(s.get('file', ''))
+            eps   = [e for e in get_items(spath) if not is_promo(e)]
             s_num, _ = find_season(strip_tags(s.get('label', '')))
             if s_num is None:
-                s_num, _ = find_season(s.get('file', ''))
+                s_num, _ = find_season(spath)
             s_num = s_num or (len(season_data) + 1)
-            season_data.append((s_num, eps, s.get('file', '')))
+            season_data.append((s_num, eps, spath))
 
         total_eps = sum(len(e) for _, e, _p in season_data)
         offset = 0
